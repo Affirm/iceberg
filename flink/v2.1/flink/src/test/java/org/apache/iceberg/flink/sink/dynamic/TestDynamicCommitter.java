@@ -30,6 +30,7 @@ import java.util.Map;
 import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.connector.sink2.Committer.CommitRequest;
 import org.apache.flink.api.connector.sink2.mocks.MockCommitRequest;
+import org.apache.flink.core.io.SimpleVersionedSerialization;
 import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
 import org.apache.flink.runtime.jobgraph.OperatorID;
 import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
@@ -51,6 +52,8 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.flink.HadoopCatalogExtension;
 import org.apache.iceberg.flink.sink.CommitSummary;
+import org.apache.iceberg.flink.sink.DeltaManifests;
+import org.apache.iceberg.flink.sink.DeltaManifestsSerializer;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
@@ -324,6 +327,95 @@ class TestDynamicCommitter {
                 .put("total-position-deletes", "0")
                 .put("total-records", "42")
                 .build());
+  }
+
+  @Test
+  void testReplayedCheckpointIsCountedAsSkippedOnRestore() throws Exception {
+    Table table = catalog.loadTable(TableIdentifier.of(TABLE1));
+    assertThat(table.snapshots()).isEmpty();
+
+    UnregisteredMetricsGroup metricGroup = new UnregisteredMetricsGroup();
+    DynamicCommitterMetrics committerMetrics = new DynamicCommitterMetrics(metricGroup);
+    DynamicCommitter dynamicCommitter =
+        new DynamicCommitter(
+            CATALOG_EXTENSION.catalog(), Maps.newHashMap(), false, 1, "sinkId", committerMetrics);
+    assertThat(committerMetrics.skippedCommittedCheckpointsOnRestoreCount()).isEqualTo(0);
+    assertThat(committerMetrics.skippedCommittedCheckpointsOnRetryCount()).isEqualTo(0);
+
+    TableKey tableKey = new TableKey(TABLE1, SnapshotRef.MAIN_BRANCH);
+    DynamicWriteResultAggregator aggregator =
+        new DynamicWriteResultAggregator(CATALOG_EXTENSION.catalogLoader(), cacheMaximumSize);
+    OneInputStreamOperatorTestHarness aggregatorHarness =
+        new OneInputStreamOperatorTestHarness(aggregator);
+    aggregatorHarness.open();
+
+    final String jobId = JobID.generate().toHexString();
+    final String operatorId = new OperatorID().toHexString();
+    final int checkpointId = 10;
+    byte[][] manifests =
+        aggregator.writeToManifests(tableKey.tableName(), WRITE_RESULT_BY_SPEC, checkpointId);
+
+    // A new checkpoint is committed and not counted as skipped.
+    dynamicCommitter.commit(
+        Sets.newHashSet(
+            new MockCommitRequest<>(
+                new DynamicCommittable(tableKey, manifests, jobId, operatorId, checkpointId))));
+    assertThat(committerMetrics.skippedCommittedCheckpointsOnRestoreCount()).isEqualTo(0);
+    assertThat(committerMetrics.skippedCommittedCheckpointsOnRetryCount()).isEqualTo(0);
+
+    // Replaying the same checkpoint is skipped before committing and counted once.
+    dynamicCommitter.commit(
+        Sets.newHashSet(
+            new MockCommitRequest<>(
+                new DynamicCommittable(tableKey, manifests, jobId, operatorId, checkpointId))));
+    assertThat(committerMetrics.skippedCommittedCheckpointsOnRestoreCount()).isEqualTo(1);
+    assertThat(committerMetrics.skippedCommittedCheckpointsOnRetryCount()).isEqualTo(0);
+
+    table.refresh();
+    assertThat(table.snapshots()).hasSize(1);
+  }
+
+  @Test
+  void testFailsClearlyWhenPendingManifestIsMissing() throws Exception {
+    Table table = catalog.loadTable(TableIdentifier.of(TABLE1));
+    assertThat(table.snapshots()).isEmpty();
+
+    DynamicCommitterMetrics committerMetrics =
+        new DynamicCommitterMetrics(new UnregisteredMetricsGroup());
+    DynamicCommitter dynamicCommitter =
+        new DynamicCommitter(
+            CATALOG_EXTENSION.catalog(), Maps.newHashMap(), false, 1, "sinkId", committerMetrics);
+
+    TableKey tableKey = new TableKey(TABLE1, SnapshotRef.MAIN_BRANCH);
+    DynamicWriteResultAggregator aggregator =
+        new DynamicWriteResultAggregator(CATALOG_EXTENSION.catalogLoader(), cacheMaximumSize);
+    OneInputStreamOperatorTestHarness aggregatorHarness =
+        new OneInputStreamOperatorTestHarness(aggregator);
+    aggregatorHarness.open();
+
+    final String jobId = JobID.generate().toHexString();
+    final String operatorId = new OperatorID().toHexString();
+    final int checkpointId = 7;
+    byte[][] manifests =
+        aggregator.writeToManifests(tableKey.tableName(), WRITE_RESULT_BY_SPEC, checkpointId);
+
+    DeltaManifests deltaManifests =
+        SimpleVersionedSerialization.readVersionAndDeSerialize(
+            DeltaManifestsSerializer.INSTANCE, manifests[0]);
+    String missingPath = deltaManifests.manifests().get(0).path();
+    table.io().deleteFile(missingPath);
+
+    CommitRequest<DynamicCommittable> commitRequest =
+        new MockCommitRequest<>(
+            new DynamicCommittable(tableKey, manifests, jobId, operatorId, checkpointId));
+
+    assertThatThrownBy(() -> dynamicCommitter.commit(Sets.newHashSet(commitRequest)))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("checkpoint " + checkpointId)
+        .hasMessageContaining(missingPath);
+
+    table.refresh();
+    assertThat(table.snapshots()).isEmpty();
   }
 
   @Test
@@ -1033,6 +1125,10 @@ class TestDynamicCommitter {
             committerMetrics);
 
     mainCommitter.commit(commitRequests);
+
+    // The commit that lost the race is counted as skipped on retry, not on restore
+    assertThat(committerMetrics.skippedCommittedCheckpointsOnRetryCount()).isEqualTo(1);
+    assertThat(committerMetrics.skippedCommittedCheckpointsOnRestoreCount()).isEqualTo(0);
 
     // Only one commit should succeed
     table.refresh();

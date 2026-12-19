@@ -114,7 +114,7 @@ class DynamicRecordProcessor<T> extends ProcessFunction<T, DynamicRecordInternal
 
     this.dynamicRecordWithConfig =
         new DynamicRecordWithConfig(new FlinkWriteConf(writeProperties, flinkConfig));
-    generator.open(openContext);
+    generator.open(openContext, getRuntimeContext().getMetricGroup());
   }
 
   @Override
