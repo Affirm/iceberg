@@ -477,6 +477,8 @@ builder.generator(new CustomRecordGenerator());
 // ... other config ...
 builder.append();
 ```
+A generator can override `open(OpenContext, MetricGroup)` to receive the operator's metric group and register its own metrics; by default this calls `open(OpenContext)`.
+
 The user should provide a converter which converts the input record to a DynamicRecord.
 We need the following information (DynamicRecord) for every record:
 

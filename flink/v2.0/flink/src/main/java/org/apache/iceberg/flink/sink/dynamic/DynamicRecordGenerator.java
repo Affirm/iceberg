@@ -20,11 +20,22 @@ package org.apache.iceberg.flink.sink.dynamic;
 
 import java.io.Serializable;
 import org.apache.flink.api.common.functions.OpenContext;
+import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.util.Collector;
 
 /** A generator to yield {@link DynamicRecord} from the provided input. */
 public interface DynamicRecordGenerator<T> extends Serializable {
   default void open(OpenContext openContext) throws Exception {}
+
+  /**
+   * Called once when the operator starts, with the operator's {@link MetricGroup} so that the
+   * generator can register its own metrics. The default implementation delegates to {@link
+   * #open(OpenContext)}, so generators that only override that method keep working unchanged.
+   * Override this method instead of {@link #open(OpenContext)} to receive the metric group.
+   */
+  default void open(OpenContext openContext, MetricGroup metricGroup) throws Exception {
+    open(openContext);
+  }
 
   /**
    * Takes the user-defined input and yields zero, one, or multiple {@link DynamicRecord}s using the

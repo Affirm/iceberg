@@ -36,6 +36,7 @@ import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 import javax.annotation.Nullable;
 import org.apache.flink.api.common.JobID;
+import org.apache.flink.api.common.functions.OpenContext;
 import org.apache.flink.api.common.typeinfo.TypeHint;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.connector.sink2.Committer;
@@ -44,6 +45,7 @@ import org.apache.flink.api.connector.sink2.mocks.MockCommitRequest;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.RestartStrategyOptions;
+import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
 import org.apache.flink.runtime.client.JobExecutionException;
 import org.apache.flink.runtime.jobgraph.JobVertex;
@@ -336,6 +338,56 @@ class TestDynamicIcebergSink extends TestFlinkIcebergSinkBase {
   @Test
   void testMixedForwardAndShuffleWrite() throws Exception {
     runForwardWriteTest(new MixedGenerator());
+  }
+
+  /** Records which {@code open} overload the operator invoked on the generator. */
+  private static class OpenTrackingGenerator extends ForwardGenerator {
+    static volatile boolean oneArgOpenCalled;
+    static volatile boolean twoArgOpenCalled;
+    static volatile MetricGroup receivedMetricGroup;
+
+    static void reset() {
+      oneArgOpenCalled = false;
+      twoArgOpenCalled = false;
+      receivedMetricGroup = null;
+    }
+  }
+
+  private static class OneArgOpenGenerator extends OpenTrackingGenerator {
+    @Override
+    public void open(OpenContext openContext) {
+      oneArgOpenCalled = true;
+    }
+  }
+
+  private static class TwoArgOpenGenerator extends OpenTrackingGenerator {
+    @Override
+    public void open(OpenContext openContext, MetricGroup metricGroup) {
+      twoArgOpenCalled = true;
+      receivedMetricGroup = metricGroup;
+      // Registering a metric proves the received group is usable.
+      metricGroup.counter("generatorTestCounter");
+    }
+  }
+
+  @Test
+  void testGeneratorOverridingOneArgOpenIsStillCalled() throws Exception {
+    OpenTrackingGenerator.reset();
+    runForwardWriteTest(new OneArgOpenGenerator());
+
+    assertThat(OpenTrackingGenerator.oneArgOpenCalled).isTrue();
+    assertThat(OpenTrackingGenerator.twoArgOpenCalled).isFalse();
+  }
+
+  @Test
+  void testGeneratorOverridingTwoArgOpenReceivesMetricGroup() throws Exception {
+    OpenTrackingGenerator.reset();
+    runForwardWriteTest(new TwoArgOpenGenerator());
+
+    assertThat(OpenTrackingGenerator.twoArgOpenCalled).isTrue();
+    assertThat(OpenTrackingGenerator.receivedMetricGroup).isNotNull();
+    // The one-arg overload is not reached when the two-arg overload is overridden.
+    assertThat(OpenTrackingGenerator.oneArgOpenCalled).isFalse();
   }
 
   private void runForwardWriteTest(DynamicRecordGenerator<DynamicIcebergDataImpl> generator)

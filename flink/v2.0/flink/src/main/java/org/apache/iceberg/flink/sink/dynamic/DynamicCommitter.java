@@ -45,6 +45,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.TableUtil;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.flink.sink.CommitSummary;
 import org.apache.iceberg.flink.sink.DeltaManifests;
@@ -176,6 +177,9 @@ class DynamicCommitter implements Committer<DynamicCommittable> {
         skippedCommitRequests
             .values()
             .forEach(list -> list.forEach(CommitRequest::signalAlreadyCommitted));
+        if (committerMetrics != null && !skippedCommitRequests.isEmpty()) {
+          committerMetrics.skippedCommittedCheckpointsOnRestore(skippedCommitRequests.size());
+        }
 
         NavigableMap<Long, List<CommitRequest<DynamicCommittable>>> uncommitted =
             jobEntry.getValue().tailMap(maxCommittedCheckpointId, false);
@@ -237,7 +241,7 @@ class DynamicCommitter implements Committer<DynamicCommittable> {
                   DeltaManifestsSerializer.INSTANCE, manifest);
           pendingResults
               .computeIfAbsent(e.getKey(), unused -> Lists.newArrayList())
-              .add(FlinkManifestUtil.readCompletedFiles(deltaManifests, table.io(), table.specs()));
+              .add(readCompletedFiles(table, deltaManifests, e.getKey()));
           manifests.addAll(deltaManifests.manifests());
         }
       }
@@ -264,6 +268,33 @@ class DynamicCommitter implements Committer<DynamicCommittable> {
     }
 
     FlinkManifestUtil.deleteCommittedManifests(table, manifests, newFlinkJobId, checkpointId);
+  }
+
+  /**
+   * Reads the files of a pending checkpoint from its manifests. A manifest object that no longer
+   * exists makes the pending commit impossible, so it fails with a message naming the table, the
+   * checkpoint and the missing path. Only {@link NotFoundException} is translated; every other
+   * failure propagates unchanged.
+   */
+  private static WriteResult readCompletedFiles(
+      Table table, DeltaManifests deltaManifests, long checkpointId) throws IOException {
+    try {
+      return FlinkManifestUtil.readCompletedFiles(deltaManifests, table.io(), table.specs());
+    } catch (NotFoundException e) {
+      List<String> missing = Lists.newArrayList();
+      for (ManifestFile manifest : deltaManifests.manifests()) {
+        if (!table.io().newInputFile(manifest.path()).exists()) {
+          missing.add(manifest.path());
+        }
+      }
+
+      throw new IllegalStateException(
+          String.format(
+              "The manifest of the pending commit for checkpoint %d of table %s no longer exists"
+                  + " and the commit cannot complete. Missing manifest: %s",
+              checkpointId, table.name(), missing.isEmpty() ? e.getMessage() : missing),
+          e);
+    }
   }
 
   private void replacePartitions(
@@ -403,6 +434,9 @@ class DynamicCommitter implements Committer<DynamicCommittable> {
           table.name(),
           checkpointId,
           e);
+      if (committerMetrics != null) {
+        committerMetrics.skippedCommittedCheckpointsOnRetry();
+      }
       return;
     }
 
